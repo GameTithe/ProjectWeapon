@@ -4,8 +4,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using ProjectWeapon.CatalogUI;
+using ProjectWeapon.CombatHud;
+using ProjectWeapon.CombatStatusUI;
 using ProjectWeapon.Dungeon;
+using ProjectWeapon.ExtractionUI;
 using ProjectWeapon.Inventory;
+using ProjectWeapon.Movement;
 using ProjectWeapon.Run;
 using ProjectWeapon.RunRecovery;
 using ProjectWeapon.Save;
@@ -15,12 +20,14 @@ using ProjectWeapon.SortieUI;
 using ProjectWeapon.Wallet;
 using ProjectWeapon.WarehouseUI;
 using ProjectWeapon.WeaponSale;
+using ProjectWeapon.WeaponSwitch;
 using ProjectWeapon.Weapons;
 using TMPro;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 using Room = ProjectWeapon.ZoneOneGreybox.ZoneOneGreybox;
+using Encounter = ProjectWeapon.ZoneOneGreybox.ZoneOneEncounter;
 
 namespace ProjectWeapon.SortieLoop
 {
@@ -41,9 +48,15 @@ namespace ProjectWeapon.SortieLoop
         [SerializeField] private WarehousePanel warehouse = null!;
         [SerializeField] private TMP_FontAsset warehouseHangul = null!;
         [SerializeField] private WeaponSalePrices warehousePrices = null!;
+        [SerializeField] private Button openCatalog = null!;
+        [SerializeField] private CatalogListPanel catalogList = null!;
+        [SerializeField] private TMP_FontAsset catalogHangul = null!;
         [SerializeField] private Button retry = null!;
         [SerializeField] private TMP_Text lobbyStatus = null!;
         [SerializeField] private TMP_Text loading = null!;
+        [SerializeField] private Canvas combatCanvas = null!;
+        [SerializeField] private VirtualJoystick combatJoystick = null!;
+        [SerializeField] private MovementSettings combatMovementSettings = null!;
 
         private AtomicSnapshotStore store = null!;
         private IReadOnlyDictionary<WeaponDefinitionId, WeaponDefinition> definitions = null!;
@@ -58,12 +71,15 @@ namespace ProjectWeapon.SortieLoop
         private bool refreshLobby;
         private bool cleaningFailedLoad;
         private bool recoveryPending;
+        private CombatHudPanel? combatStatus;
+        private ExtractionStatusPanel? extractionStatus;
         private RunLifecycleRelay lifecycle = null!;
         private Scene roomScene;
         private AsyncOperation? roomLoad;
         private TMP_Text retryLabel = null!;
 
         public Room? ActiveRoom { get; private set; }
+        public CombatActionHud? ActiveHud { get; private set; }
         public SortieManifest? ActiveManifest => active?.Manifest;
         public bool IsInLobby => active == null && lobby.activeSelf;
 
@@ -87,6 +103,9 @@ namespace ProjectWeapon.SortieLoop
             results.Initialize(weapons, hangul);
             openEquipment.onClick.AddListener(OpenEquipment);
             openWarehouse.onClick.AddListener(OpenWarehouse);
+            openCatalog.onClick.AddListener(OpenCatalog);
+            catalogList.Initialize(catalogHangul, ReadCatalogSnapshot);
+            catalogList.Closed += () => lobby.SetActive(true);
             var townRun = new RunState(() => TimeSpan.Zero);
             var sales = new WeaponSaleService(store, townRun, weapons, warehousePrices);
             warehouse.Initialize(weapons, warehouseHangul, warehousePrices, townRun, ReadWarehouse,
@@ -102,6 +121,11 @@ namespace ProjectWeapon.SortieLoop
 
         private void LateUpdate()
         {
+            if (combatStatus && active is { } sortie)
+                combatStatus!.RefreshTime(sortie.Clock());
+            if (extractionStatus)
+                extractionStatus!.Render();
+
             if (!refreshLobby)
                 return;
 
@@ -117,6 +141,68 @@ namespace ProjectWeapon.SortieLoop
                 lifecycle.RecoveryChanged -= HandleRecovery;
             if (active != null)
                 active.Run.RunResultFinalized -= FinishSortie;
+        }
+
+        private void BindCombatHud(Room room, ActiveSortie sortie)
+        {
+            PlayerMovement movement = room.Movement
+                ?? throw new InvalidOperationException("The combat room needs a movement controller.");
+            Encounter encounter = room.Encounter
+                ? room.Encounter : throw new InvalidOperationException("The combat room needs an encounter.");
+            bool IsWeaponActionBusy() => movement.IsDodging || encounter.IsWeaponActionBusy;
+            var equipment = new EquippedWeaponSelection(sortie.Run, sortie.Field, weapons,
+                IsWeaponActionBusy, new WeaponActionLocks());
+            var skills = encounter.BindPlayerEquipment(equipment, () => movement.IsDodging);
+
+            ActiveHud = CombatActionHud.Create(combatCanvas, combatJoystick, hangul);
+            ActiveHud.Bind(new CombatHudBindings(sortie.Run, movement, combatMovementSettings, sortie.Field,
+                equipment, skills, sortie.Clock, () => CanControlRoom(room), () => room.CanStartExtraction,
+                room.TryStartExtraction, IsWeaponActionBusy, Encounter.SupportsManualSkill));
+
+            var statusObject = new GameObject("Combat Status", typeof(RectTransform), typeof(CombatHudPanel));
+            var statusRect = (RectTransform)statusObject.transform;
+            statusRect.SetParent(ActiveHud.SafeAreaRoot, false);
+            statusRect.anchorMin = Vector2.zero;
+            statusRect.anchorMax = Vector2.one;
+            statusRect.offsetMin = statusRect.offsetMax = Vector2.zero;
+            CombatHudPanel status = statusRect.GetComponent<CombatHudPanel>();
+            combatStatus = status;
+            status.Initialize(warehouseHangul);
+            status.Bind(encounter.Health, sortie.Countdown, sortie.Field, weapons, sortie.Clock(), equipment.ActiveSlotIndex);
+            equipment.ActiveSlotChanged += selected => status.RefreshEquipment(selected.SlotIndex);
+
+            var extractionObject = new GameObject("Extraction Status", typeof(RectTransform), typeof(ExtractionStatusPanel));
+            var extractionRect = (RectTransform)extractionObject.transform;
+            extractionRect.SetParent(ActiveHud.SafeAreaRoot, false);
+            extractionRect.anchorMin = extractionRect.anchorMax = extractionRect.pivot = new Vector2(.5f, 1f);
+            extractionRect.anchoredPosition = new Vector2(0f, -76f);
+            extractionRect.sizeDelta = new Vector2(336f, 68f);
+            var extraction = extractionObject.GetComponent<ExtractionStatusPanel>();
+            extraction.Initialize(sortie.Run, sortie.Countdown.Extraction, hangul);
+            extractionStatus = extraction;
+        }
+
+        private bool CanControlRoom(Room room) => room && room == ActiveRoom && !returning && !lifecycle.IsGameplayBlocked
+            && active is { Result: null, Receipt: null };
+
+        private void RefreshCombatHud()
+        {
+            if (!ActiveHud)
+                return;
+
+            ActiveHud!.SetVisible(ActiveRoom && CanControlRoom(ActiveRoom!));
+        }
+
+        private void RemoveCombatHud()
+        {
+            if (ActiveHud)
+            {
+                ActiveHud!.gameObject.SetActive(false);
+                Destroy(ActiveHud.gameObject);
+            }
+            ActiveHud = null;
+            combatStatus = null;
+            extractionStatus = null;
         }
 
         private void ShowLobby()
@@ -208,6 +294,28 @@ namespace ProjectWeapon.SortieLoop
             equipment!.Open();
         }
 
+        private void OpenCatalog()
+        {
+            if (active != null || returning || !lobby.activeSelf || !lifecycle.IsAvailable)
+                return;
+            lobby.SetActive(false);
+            catalogList.Open();
+        }
+
+        private SaveSnapshot? ReadCatalogSnapshot()
+        {
+            try
+            {
+                // The read-only roster can interpret saved entries beyond the loaded combat definitions.
+                return store.Load();
+            }
+            catch (Exception error) when (error is IOException || error is InvalidDataException
+                || error is UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
         private bool IsWarehouseOpen => active == null && !returning && warehouse.IsOpen;
 
         private void OpenWarehouse()
@@ -281,8 +389,7 @@ namespace ProjectWeapon.SortieLoop
             run.RunResultFinalized += FinishSortie;
             var recovery = new RunRecoveryCoordinator(run, countdown.Extraction, store, definitions.ContainsKey,
                 (snapshot, id) => id.Value == start.Manifest.RunId && start.Manifest.MatchesReservations(snapshot.Weapons));
-            // Each room frame submits its observations synchronously before a Unity lifecycle callback can run.
-            lifecycle.Initialize(recovery, () => Array.Empty<RunSignal>(), HasLiveWorld);
+            lifecycle.Initialize(recovery, () => ActiveRoom?.DrainAcceptedDodgeSignals() ?? Array.Empty<RunSignal>(), HasLiveWorld);
             return start;
         }
 
@@ -295,6 +402,7 @@ namespace ProjectWeapon.SortieLoop
 
             ActiveRoom?.SetRecoveryBlocked(lifecycle.IsGameplayBlocked);
             recoveryPending = recovery.Status == RunRecoveryStatus.RecoveryPending;
+            RefreshCombatHud();
             switch (recovery.Status)
             {
                 case RunRecoveryStatus.Resumed:
@@ -314,6 +422,7 @@ namespace ProjectWeapon.SortieLoop
                     break;
                 case RunRecoveryStatus.Settled when recovery.Receipt is { } receipt:
                     active.Receipt = receipt;
+                    RemoveCombatHud();
                     if (active.Result == null)
                         lifecycle.ClearRun();
                     retry.gameObject.SetActive(false);
@@ -380,9 +489,15 @@ namespace ProjectWeapon.SortieLoop
                 WeaponInstance equipped = active.Manifest.Equipped[0];
                 definitions.TryGetValue(equipped.DefinitionId, out WeaponDefinition definition);
                 room.BindRun(active.Run, active.Countdown, active.Clock, active.Field, definition);
+                BindCombatHud(room, active);
+                var boss = room.Encounter.Boss.Boss!;
+                var defeat = new BossDefeatTracker(active.Run, boss.TargetId);
+                boss.Defeated += (id, target, time) => defeat.TryRecordEnemyDeath(id, target, time);
+                active.BossDefeat = defeat;
                 ActiveRoom = room;
                 active.HasEntered = true;
                 room.SetRecoveryBlocked(lifecycle.IsGameplayBlocked);
+                RefreshCombatHud();
                 if (!recoveryPending)
                     loading.gameObject.SetActive(false);
                 return;
@@ -396,6 +511,7 @@ namespace ProjectWeapon.SortieLoop
                 // A bind failure must never replace the previously saved run with a fresh one.
             }
 
+            RemoveCombatHud();
             if (room != null)
                 room.enabled = false;
             cleaningFailedLoad = true;
@@ -441,6 +557,7 @@ namespace ProjectWeapon.SortieLoop
 
             active.Result = result;
             active.HeldAtEnd = active.Field.Snapshot();
+            RemoveCombatHud();
             ActiveRoom?.StopMovement();
             if (!lifecycle.IsGameplayBlocked)
                 SettleActive();
@@ -451,11 +568,15 @@ namespace ProjectWeapon.SortieLoop
             if (active?.Result is not { } result || active.HeldAtEnd == null || returning || recoveryPending)
                 return;
 
+            Func<SaveSnapshot, int?>? proposeNextZone = null;
+            if (result.Succeeded && active.BossDefeat?.Evidence is BossDefeatEvidence defeat)
+                proposeNextZone = current => ZoneProgression.Restore(zones, current).ProposeNextUnlock(result, defeat);
+
             RunSettlementCommit? commit = null;
             try
             {
                 commit = new RunSettlementCoordinator(store).TrySettle(result, active.Manifest, active.HeldAtEnd,
-                    active.Wallet, requireExactReservations: true);
+                    active.Wallet, requireExactReservations: true, proposeNextZone: proposeNextZone);
             }
             catch (IOException)
             {
@@ -504,6 +625,7 @@ namespace ProjectWeapon.SortieLoop
             if (scene != roomScene)
                 return;
 
+            RemoveCombatHud();
             roomScene = default;
             ActiveRoom = null;
             cleaningFailedLoad = false;
@@ -512,6 +634,9 @@ namespace ProjectWeapon.SortieLoop
             else
                 OfferRoomRetry();
         }
+
+        /// <summary>Reads the active profile's confirmed unlocks for the zone menu.</summary>
+        public ZoneProgression ReadZoneProgression() => ZoneProgression.Restore(zones, store.Load());
 
         private void FinishReturning()
         {
@@ -545,6 +670,7 @@ namespace ProjectWeapon.SortieLoop
             internal InventoryService Field { get; }
             internal RunCoinAccumulator Wallet { get; }
             internal RunResult? Result { get; set; }
+            internal BossDefeatTracker? BossDefeat { get; set; }
             internal IReadOnlyList<WeaponInstance>? HeldAtEnd { get; set; }
             internal SettlementSaveRecord? Receipt { get; set; }
             internal bool HasEntered { get; set; }
