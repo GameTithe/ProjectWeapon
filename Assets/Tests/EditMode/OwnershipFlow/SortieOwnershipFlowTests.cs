@@ -131,8 +131,7 @@ namespace ProjectWeapon.OwnershipFlow.Tests
             Assert.That(town.Snapshot().Where(item => item.Location.Kind == WeaponLocationKind.Warehouse)
                 .Select(item => item.Id).Intersect(field.Snapshot().Select(item => item.Id)), Is.Empty);
 
-            var inFlight = new SaveSnapshot(before.Revision + 1, before.ConfirmedCoins, town.Snapshot(),
-                before.Catalog, before.Settlements, before.CoinWeaponDraws);
+            SaveSnapshot inFlight = before.Next(before.ConfirmedCoins, weapons: town.Snapshot());
             Assert.That(store.Commit(before.Revision, inFlight).Status, Is.EqualTo(SnapshotCommitStatus.Committed));
             var reopened = new AtomicSnapshotStore(path);
             SaveSnapshot persisted = reopened.Load()!;
@@ -157,10 +156,11 @@ namespace ProjectWeapon.OwnershipFlow.Tests
             Assert.That(terminal.Reason, Is.EqualTo(reason));
             var wallet = new RunCoinAccumulator(id);
             wallet.AddReward(35);
-            RunSettlementCommit first = new RunSettlementCoordinator(store).TrySettle(terminal, manifest, field.Snapshot(), wallet);
+            RunSettlementCommit first = new RunSettlementCoordinator(store)
+                .TrySettle(terminal, manifest, field.Snapshot(), wallet, requireExactReservations: true);
             Assert.That(first.Status, Is.EqualTo(RunSettlementStatus.Committed));
             RunSettlementCommit again = new RunSettlementCoordinator(new AtomicSnapshotStore(path))
-                .TrySettle(terminal, manifest, field.Snapshot(), wallet);
+                .TrySettle(terminal, manifest, field.Snapshot(), wallet, requireExactReservations: true);
             Assert.That(again.Status, Is.EqualTo(RunSettlementStatus.AlreadyCommitted));
             Assert.That(again.Receipt!.Result, Is.EqualTo(first.Receipt!.Result));
             SaveSnapshot settled = store.Load()!;
