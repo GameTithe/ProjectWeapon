@@ -49,6 +49,7 @@ namespace ProjectWeapon.HuntingBowSkill
     {
         private readonly RunState run;
         private readonly RunId runId;
+        private readonly TimeSpan deadline;
         private readonly PhysicsScene2D physicsScene;
         private readonly ContactFilter2D filter;
         private readonly int blockingLayers;
@@ -69,6 +70,7 @@ namespace ProjectWeapon.HuntingBowSkill
                 throw new ArgumentException("Arrows need the owning 2D physics scene.", nameof(physicsScene));
 
             runId = session.Id;
+            deadline = session.Deadline;
             observedThrough = session.StartedAt;
             this.physicsScene = physicsScene;
             this.blockingLayers = blockingLayers;
@@ -80,7 +82,7 @@ namespace ProjectWeapon.HuntingBowSkill
 
         public IReadOnlyList<HuntingBowArrowSnapshot> GetActiveArrows()
         {
-            if (!IsLiveRun(observedThrough))
+            if (observedThrough >= deadline || !IsRunOpen())
                 return Array.Empty<HuntingBowArrowSnapshot>();
 
             var snapshot = new HuntingBowArrowSnapshot[flights.Count];
@@ -91,9 +93,9 @@ namespace ProjectWeapon.HuntingBowSkill
 
         public bool TryStart(ManualSkillActivationRequest request)
         {
-            if (request.RunId != runId || request.StartedAt < observedThrough || !IsLiveRun(request.StartedAt)
+            if (request.RunId != runId || request.StartedAt < observedThrough || request.StartedAt >= deadline || !IsRunOpen()
                 || run.Phase != RunPhase.Exploring || request.Pattern is not HuntingBowTripleArrowPattern pattern
-                || !pattern.TryGetLifetime(out TimeSpan lifetime) || request.Aim.Kind != ManualSkillAimKind.Direction)
+                || !pattern.TryGetLifetime(request, out TimeSpan lifetime))
                 return false;
 
             WorldPoint2D aim = request.Aim.Vector;
@@ -126,7 +128,7 @@ namespace ProjectWeapon.HuntingBowSkill
         {
             if (impacts == null)
                 throw new ArgumentNullException(nameof(impacts));
-            if (!IsLiveRun(now))
+            if (!IsRunOpen())
             {
                 flights.Clear();
                 if (now > observedThrough)
@@ -140,17 +142,22 @@ namespace ProjectWeapon.HuntingBowSkill
             if (flights.Count == 0)
                 return;
 
+            bool reachesDeadline = now >= deadline;
+            TimeSpan sweepThrough = reachesDeadline ? deadline : now;
             stepImpacts.Clear();
             for (int i = 0; i < flights.Count; i++)
             {
                 Flight flight = flights[i];
-                if (AdvanceFlight(flight, now) is DamageRequest hit)
+                if (AdvanceFlight(flight, sweepThrough, reachesDeadline) is DamageRequest hit)
                 {
                     TimeSpan contactAt = flight.StartedAt + flight.Projectile.Elapsed;
                     stepImpacts.Add((i, new HuntingBowArrowImpact(runId, flight.WeaponId, contactAt, hit)));
                 }
             }
-            flights.RemoveAll(flight => flight.Projectile.Phase != ProjectilePhase.Active);
+            if (reachesDeadline)
+                flights.Clear();
+            else
+                flights.RemoveAll(flight => flight.Projectile.Phase != ProjectilePhase.Active);
             stepImpacts.Sort((left, right) =>
             {
                 int order = left.Impact.ContactAt.CompareTo(right.Impact.ContactAt);
@@ -160,14 +167,14 @@ namespace ProjectWeapon.HuntingBowSkill
                 impacts.Add(impact.Impact);
         }
 
-        private bool IsLiveRun(TimeSpan now)
+        private bool IsRunOpen()
             => run.CurrentRun is { } session && session.Id == runId && run.Result == null
-                && now < session.Deadline && physicsScene.IsValid();
+                && physicsScene.IsValid();
 
-        private DamageRequest? AdvanceFlight(Flight flight, TimeSpan now)
+        private DamageRequest? AdvanceFlight(Flight flight, TimeSpan sweepThrough, bool reachesDeadline)
         {
             ProjectileLifecycle projectile = flight.Projectile;
-            TimeSpan elapsed = now - flight.StartedAt;
+            TimeSpan elapsed = sweepThrough - flight.StartedAt;
             TimeSpan segmentEnd = elapsed < projectile.Lifetime ? elapsed : projectile.Lifetime;
             TimeSpan segment = segmentEnd - projectile.Elapsed;
             if (segment <= TimeSpan.Zero)
@@ -181,7 +188,8 @@ namespace ProjectWeapon.HuntingBowSkill
             {
                 var direction = new Vector2((float)(velocity.X / speed), (float)(velocity.Y / speed));
                 physicsScene.Raycast(origin, direction, distance, filter, contacts);
-                if (TryFindContact(flight, distance, segmentEnd == projectile.Lifetime, out var contact))
+                bool excludesEndpoint = reachesDeadline || segmentEnd == projectile.Lifetime;
+                if (TryFindContact(flight, distance, excludesEndpoint, out var contact))
                 {
                     long hitTicks = (long)(segment.Ticks * Math.Min(1d, (double)contact.Distance / distance));
                     TimeSpan hitAt = projectile.Elapsed + TimeSpan.FromTicks(hitTicks);
@@ -196,13 +204,13 @@ namespace ProjectWeapon.HuntingBowSkill
             return null;
         }
 
-        private bool TryFindContact(Flight flight, float length, bool reachesLifetime,
+        private bool TryFindContact(Flight flight, float length, bool excludesEndpoint,
             out (float Distance, TargetCandidate? Target) contact)
         {
             contact = (float.PositiveInfinity, null);
             foreach (RaycastHit2D hit in contacts)
             {
-                if (hit.distance > contact.Distance || (reachesLifetime && hit.distance >= length))
+                if (hit.distance > contact.Distance || (excludesEndpoint && hit.distance >= length))
                     break;
 
                 Collider2D collider = hit.collider;

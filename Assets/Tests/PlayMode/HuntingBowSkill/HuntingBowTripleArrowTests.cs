@@ -34,6 +34,7 @@ namespace ProjectWeapon.HuntingBowSkill.Tests
         private PhysicsScene2D physicsScene;
         private RunState run = null!;
         private RunId runId;
+        private WeaponCatalog catalog = null!;
         private WeaponDefinition bow = null!;
         private WeaponInstance firstBow = null!;
         private WeaponInstance secondBow = null!;
@@ -50,19 +51,24 @@ namespace ProjectWeapon.HuntingBowSkill.Tests
             clock = TimeSpan.Zero;
             scene = SceneManager.CreateScene("KAN-134 " + Guid.NewGuid(), new CreateSceneParameters(LocalPhysicsMode.Physics2D));
             physicsScene = scene.GetPhysicsScene2D();
-            var catalog = AssetDatabase.LoadAssetAtPath<WeaponCatalog>(Starter + "PrototypeStarterWeaponCatalog.asset");
+            catalog = AssetDatabase.LoadAssetAtPath<WeaponCatalog>(Starter + "PrototypeStarterWeaponCatalog.asset");
             Assert.That(catalog, Is.Not.Null);
             bow = catalog.CreateLookup()[BowId];
-            firstBow = WeaponInstance.Create(bow.Id, WeaponProvenance.Personal, WeaponLocation.Equipped(0));
-            secondBow = WeaponInstance.Create(bow.Id, WeaponProvenance.Personal, WeaponLocation.Equipped(1));
             run = new RunState(() => clock);
             runId = RunId.New();
             Assert.That(run.TryStartRun(runId, 1, Ms(10000)), Is.True);
             effect = new HuntingBowTripleArrowEffect(run, physicsScene, 1 << TargetLayer, 1 << SolidLayer,
                 collider => targets.TryGetValue(collider, out TargetCandidate target) ? target : null);
+            BindEquipment(catalog, bow.Id);
+        }
+
+        private void BindEquipment(WeaponCatalog equippedCatalog, WeaponDefinitionId patternOwner)
+        {
+            firstBow = WeaponInstance.Create(patternOwner, WeaponProvenance.Personal, WeaponLocation.Equipped(0));
+            secondBow = WeaponInstance.Create(patternOwner, WeaponProvenance.Personal, WeaponLocation.Equipped(1));
             locks = new WeaponActionLocks();
             selection = new EquippedWeaponSelection(run, new InventoryService(new[] { firstBow, secondBow }),
-                catalog, () => false, locks);
+                equippedCatalog, () => false, locks);
             executor = new ManualSkillExecutor(run, selection, effect, () => false, _ => null, "player");
         }
 
@@ -223,6 +229,58 @@ namespace ProjectWeapon.HuntingBowSkill.Tests
             Assert.That(effect.GetActiveArrows(), Is.Empty);
             Assert.That(Advance(9999), Is.Empty);
             Assert.That(Activate(10000, Forward), Is.EqualTo(ManualSkillActivationStatus.Unavailable));
+        }
+
+        [TestCase(10000)]
+        [TestCase(10080)]
+        public void FirstDeadlineFramePreservesEarlierContactButExcludesExactAndLaterContacts(int observedAt)
+        {
+            MakeTarget("earlier", OnRay(-15, 1.5f), new Vector2(.1f, .18f));
+            MakeTarget("deadline", new Vector2(2.625f, 0), new Vector2(.25f, .12f));
+            MakeTarget("after-deadline", OnRay(15, 2.8f), new Vector2(.1f, .18f));
+
+            // At ten units/s the center projectile reaches the face at x=2.5 exactly at 10000ms.
+            Assert.That(Activate(9750, Forward), Is.EqualTo(ManualSkillActivationStatus.Started));
+            List<HuntingBowArrowImpact> hits = Advance(observedAt);
+
+            Assert.That(run.Result, Is.Null);
+            Assert.That(hits.Select(hit => hit.Damage.TargetId), Is.EqualTo(new[] { "earlier" }));
+            Assert.That(hits[0].ContactAt, Is.GreaterThan(Ms(9750)).And.LessThan(Ms(10000)));
+            Assert.That(effect.GetActiveArrows(), Is.Empty);
+            Assert.That(Advance(observedAt + 1), Is.Empty);
+        }
+
+        [TestCase("repeater_bow", 1, WeaponKind.Bow)]
+        [TestCase("hunting_bow", 2, WeaponKind.Bow)]
+        [TestCase("hunting_bow", 1, WeaponKind.Sword)]
+        public void InvalidWeaponBindingCannotLaunchOrSpendCooldown(string id, int grade, WeaponKind kind)
+        {
+            WeaponDefinition candidate = Object.Instantiate(bow);
+            WeaponCatalog isolatedCatalog = Object.Instantiate(catalog);
+            try
+            {
+                var weaponFields = new SerializedObject(candidate);
+                weaponFields.FindProperty("definitionId").stringValue = id;
+                weaponFields.FindProperty("grade").intValue = grade;
+                weaponFields.FindProperty("kind").intValue = (int)kind;
+                weaponFields.ApplyModifiedPropertiesWithoutUndo();
+
+                var catalogFields = new SerializedObject(isolatedCatalog);
+                SerializedProperty definitions = catalogFields.FindProperty("definitions");
+                definitions.arraySize = 1;
+                definitions.GetArrayElementAtIndex(0).objectReferenceValue = candidate;
+                catalogFields.ApplyModifiedPropertiesWithoutUndo();
+                BindEquipment(isolatedCatalog, candidate.Id);
+
+                Assert.That(Activate(100, Forward), Is.EqualTo(ManualSkillActivationStatus.EffectRejected));
+                Assert.That(effect.GetActiveArrows(), Is.Empty);
+                Assert.That(locks.ReadyAt(CombatWeaponAction.Skill, firstBow.Id), Is.EqualTo(TimeSpan.Zero));
+            }
+            finally
+            {
+                Object.DestroyImmediate(isolatedCatalog);
+                Object.DestroyImmediate(candidate);
+            }
         }
 
         [TestCase(false)]
