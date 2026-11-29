@@ -15,17 +15,19 @@ using Unity.Services.CloudSave.Model;
 namespace ProjectWeapon.WeeklyChallenge;
 
 /// <summary>Uses only the authenticated server context and existing, scoped Cloud Save records.</summary>
-internal sealed class CloudSaveWeeklyStore : IWeeklyAttemptStore, IWeeklyConditionStore
+internal sealed class CloudSaveWeeklyStore : IWeeklyAttemptStore, IWeeklyConditionStore, IWeeklyOutcomeStore
 {
     private readonly IExecutionContext context;
     private readonly IGameApiClient api;
     private readonly string key;
+    private readonly string outcomesKey;
 
     private CloudSaveWeeklyStore(IExecutionContext context, IGameApiClient api, Guid environment)
     {
         this.context = context;
         this.api = api;
         key = "weekly_challenge_v1_" + environment.ToString("N");
+        outcomesKey = "weekly_outcomes_v1_" + environment.ToString("N");
     }
 
     internal static bool TryBind(IExecutionContext context, IGameApiClient api, [NotNullWhen(true)] out CloudSaveWeeklyStore? store)
@@ -60,6 +62,40 @@ internal sealed class CloudSaveWeeklyStore : IWeeklyAttemptStore, IWeeklyConditi
             return false;
 
         var body = new SetItemBody(key, JsonSerializer.Serialize(next), observed.WriteLock);
+        try
+        {
+            await api.CloudSaveData.SetProtectedItemAsync(context, context.ServiceToken, context.ProjectId,
+                context.PlayerId, body);
+            return true;
+        }
+        catch (ApiException ex) when (IsConflict(ex))
+        {
+            return false;
+        }
+    }
+
+    async Task<LockedWeeklyOutcomes?> IWeeklyOutcomeStore.ReadAsync(string accountId)
+    {
+        if (accountId != context.PlayerId)
+            return null;
+
+        var response = await api.CloudSaveData.GetProtectedItemsAsync(context, context.AccessToken, context.ProjectId,
+            context.PlayerId, new List<string> { outcomesKey });
+        var item = response.Data.Results.SingleOrDefault(item => item.Key == outcomesKey);
+        if (item is null || string.IsNullOrWhiteSpace(item.WriteLock)
+            || Read<WeeklyOutcomeLedger>(item.Value) is not { } ledger)
+            return null;
+        return new(item.WriteLock, ledger);
+    }
+
+    async Task<bool> IWeeklyOutcomeStore.TryReplaceAsync(string accountId, LockedWeeklyOutcomes observed,
+        WeeklyOutcomeLedger next)
+    {
+        if (accountId != context.PlayerId || next.AccountId != accountId || observed.Ledger.AccountId != accountId
+            || string.IsNullOrWhiteSpace(observed.WriteLock))
+            return false;
+
+        var body = new SetItemBody(outcomesKey, JsonSerializer.Serialize(next), observed.WriteLock);
         try
         {
             await api.CloudSaveData.SetProtectedItemAsync(context, context.ServiceToken, context.ProjectId,
