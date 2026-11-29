@@ -31,7 +31,7 @@ using TouchPhase = UnityEngine.InputSystem.TouchPhase;
 
 namespace ProjectWeapon.SortieLoop.Tests
 {
-    public sealed class SortieLoopTests
+    public sealed partial class SortieLoopTests
     {
         private const string LobbyPath = "Assets/Scenes/SortieLoop/SortieLoop.unity";
         private const string RoomName = "ZoneOneGreybox";
@@ -71,7 +71,7 @@ namespace ProjectWeapon.SortieLoop.Tests
             yield return LoadLobby(path);
         }
 
-        private IEnumerator LoadLobby(string path)
+        private IEnumerator LoadLobby(string path, Action<SortieLoopHost>? arrange = null)
         {
             void ConfigureLobby(Scene scene, LoadSceneMode mode)
             {
@@ -81,6 +81,7 @@ namespace ProjectWeapon.SortieLoop.Tests
                 lobby = scene;
                 host = scene.GetRootGameObjects().SelectMany(root => root.GetComponentsInChildren<SortieLoopHost>(true))
                     .Single();
+                arrange?.Invoke(host);
                 host.Configure(path, () => clock);
             }
 
@@ -135,6 +136,8 @@ namespace ProjectWeapon.SortieLoop.Tests
             yield return StartSortie(chooseSword: true);
             Room room = host.ActiveRoom!;
             RunId firstRun = room.Run.CurrentRun!.Id;
+            CombatActionHud hud = host.ActiveHud!;
+            Assert.That(hud.SafeAreaRoot.Find("Extraction Status/Status").gameObject.activeSelf, Is.False);
             AssertReserved(sword, firstRun, revision: 2);
             AssertWarehouse(store.Load()!, warehouseSpare);
 
@@ -151,7 +154,9 @@ namespace ProjectWeapon.SortieLoop.Tests
             var rangedImpact = room.Encounter.Ranged.Brain.ActiveAttack!.Value.HitsAt;
             int health = room.Encounter.PlayerHealth;
 
-            yield return PressInteract();
+            ClickByRaycast(ButtonNamed("Extract"));
+            yield return null;
+            yield return ExpectExtractionHud(hud, "귀환 중", "0%");
             ExtractionAttempt interruptedByMovement = ActiveAttempt(room);
             Assert.That(interruptedByMovement.CompletesAt - interruptedByMovement.StartedAt,
                 Is.EqualTo(TimeSpan.FromSeconds(3)));
@@ -161,31 +166,47 @@ namespace ProjectWeapon.SortieLoop.Tests
             SendKeyboard();
             AssertCancelled(room, firstRun);
             Assert.That(room.Encounter.PlayerHealth, Is.EqualTo(health));
+            yield return ExpectExtractionHud(hud, "이동으로 귀환 중단");
 
             room.Player.position = room.ExtractionCenter;
-            yield return PressInteract();
+            yield return WaitUntilOrFail(() => ButtonNamed("Extract").interactable, "The return button did not enable at the portal.");
+            ClickByRaycast(ButtonNamed("Extract"));
+            yield return null;
+            yield return ExpectExtractionHud(hud, "귀환 중", "0%");
             ExtractionAttempt interruptedByHit = ActiveAttempt(room);
             Assert.That(interruptedByHit.Id, Is.Not.EqualTo(interruptedByMovement.Id));
             SetElapsed(rangedImpact);
             yield return null;
             AssertCancelled(room, firstRun);
-            Assert.That(room.Encounter.PlayerHealth, Is.LessThan(health));
+            Assert.That(room.Encounter.PlayerHealth, Is.EqualTo(health - 6));
+            yield return ExpectExtractionHud(hud, "공격으로 귀환 중단");
 
             yield return DefeatRangedEnemy(room);
             room.Player.position = room.ExtractionCenter;
-            yield return PressInteract();
+            yield return WaitUntilOrFail(() => ButtonNamed("Extract").interactable, "The return button did not enable at the portal.");
+            ClickByRaycast(ButtonNamed("Extract"));
+            yield return null;
+            yield return ExpectExtractionHud(hud, "귀환 중", "0%");
             ExtractionAttempt completed = ActiveAttempt(room);
+            SetElapsed(completed.StartedAt + TimeSpan.FromMilliseconds(1500));
+            yield return null;
+            yield return ExpectExtractionHud(hud, "귀환 중", "50%");
             SetElapsed(completed.CompletesAt - TimeSpan.FromMilliseconds(1));
             yield return null;
             Assert.That(room.Phase, Is.EqualTo(RunPhase.Extracting));
+            yield return ExpectExtractionHud(hud, "귀환 중", "99%");
             Assert.That(store.Load()!.Settlements, Is.Empty);
 
             SetElapsed(completed.CompletesAt);
             yield return null;
             Assert.That(room.Phase, Is.EqualTo(RunPhase.Succeeded));
             Assert.That(room.Run.Result!.EffectiveAt, Is.EqualTo(completed.CompletesAt));
+            Assert.That(host.ActiveHud, Is.Null);
+            Assert.That(VisibleResultTitle()?.text, Is.EqualTo("귀환 성공"));
             SaveSnapshot written = store.Load()!;
             RunSettlementDetails details = ReadReceipt(written, firstRun, RunEndReason.Extracted);
+            Assert.That(details.UnlockedZoneId, Is.Null);
+            Assert.That(host.ReadZoneProgression().HighestUnlockedZoneId, Is.EqualTo(1));
             AssertWarehouse(written, sword);
             AssertWarehouse(written, warehouseSpare);
             AssertWarehouse(written, loot);
@@ -200,6 +221,7 @@ namespace ProjectWeapon.SortieLoop.Tests
             yield return StartSortie(chooseSword: false);
             Room next = host.ActiveRoom!;
             RunId nextRun = next.Run.CurrentRun!.Id;
+            Assert.That(host.ActiveHud!.SafeAreaRoot.Find("Extraction Status/Status").gameObject.activeSelf, Is.False);
             Assert.That(nextRun, Is.Not.EqualTo(firstRun));
             WeaponInstance loan = host.ActiveManifest!.Equipped.Single();
             Assert.That(loan.Provenance, Is.EqualTo(WeaponProvenance.Loan));
@@ -211,11 +233,55 @@ namespace ProjectWeapon.SortieLoop.Tests
         }
 
         [UnityTest]
+        public IEnumerator CompletedChannelWithLockedSaveOffersRetryBeforeTheReceiptBasedSuccessScreen()
+        {
+            yield return StartSortie(chooseSword: true);
+            Room room = host.ActiveRoom!;
+            Assert.That(host.ReadZoneProgression().HighestUnlockedZoneId, Is.EqualTo(1));
+            DeliverLethalBossHit(room);
+            yield return DefeatRangedEnemy(room);
+            room.Player.position = room.ExtractionCenter;
+            yield return null;
+            ClickByRaycast(ButtonNamed("Extract"));
+            yield return null;
+            ExtractionAttempt attempt = ActiveAttempt(room);
+
+            string lockPath = Path.Combine(profileDirectory!, "snapshot.json.lock");
+            using (new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                SetElapsed(attempt.CompletesAt);
+                yield return null;
+                Assert.That(room.Run.Result?.Reason, Is.EqualTo(RunEndReason.Extracted));
+                Assert.That(host.ActiveHud, Is.Null);
+                Assert.That(VisibleResultTitle(), Is.Null);
+                Assert.That(ButtonNamed("Retry Settlement").interactable, Is.True);
+                Assert.That(store.Load()!.Settlements, Is.Empty);
+                Assert.That(host.ReadZoneProgression().HighestUnlockedZoneId, Is.EqualTo(1));
+            }
+
+            Click(ButtonNamed("Retry Settlement"));
+            yield return null;
+            Assert.That(VisibleResultTitle()?.text, Is.EqualTo("귀환 성공"));
+            Assert.That(store.Load()!.Settlements, Has.Count.EqualTo(1));
+            RunSettlementDetails receipt = ReadReceipt(store.Load()!, room.Run.CurrentRun!.Id, RunEndReason.Extracted);
+            Assert.That(receipt.UnlockedZoneId, Is.EqualTo(2));
+            Assert.That(host.ReadZoneProgression().HighestUnlockedZoneId, Is.EqualTo(2));
+
+            yield return ReturnToLobby();
+            yield return SceneManager.UnloadSceneAsync(lobby);
+            yield return LoadLobby(Path.Combine(profileDirectory!, "snapshot.json"));
+            Assert.That(host.ReadZoneProgression().HighestUnlockedZoneId, Is.EqualTo(2));
+            Assert.That(store.Load()!.Settlements, Has.Count.EqualTo(1));
+            yield return AssertReopenedZonesReadDurableUnlock();
+        }
+
+        [UnityTest]
         public IEnumerator ExactDeadlineTakesPriorityAndCommitsOnlyOneLossSettlement()
         {
             yield return StartSortie(chooseSword: true);
             Room room = host.ActiveRoom!;
             RunId run = room.Run.CurrentRun!.Id;
+            DeliverLethalBossHit(room);
             yield return OpenChestAndPickUp(room);
             WeaponInstance loot = pickedUp!;
 
@@ -238,6 +304,8 @@ namespace ProjectWeapon.SortieLoop.Tests
             Assert.That(room.Run.Result.Remaining, Is.EqualTo(TimeSpan.Zero));
             SaveSnapshot written = store.Load()!;
             RunSettlementDetails details = ReadReceipt(written, run, RunEndReason.TimeExpired);
+            Assert.That(details.UnlockedZoneId, Is.Null);
+            Assert.That(host.ReadZoneProgression().HighestUnlockedZoneId, Is.EqualTo(1));
             CollectionAssert.AreEqual(new[] { warehouseSpare.Id }, written.Weapons.Select(item => item.Id));
             CollectionAssert.AreEquivalent(new[] { sword.Id.ToString(), loot.Id.ToString() },
                 details.LostWeapons.Select(item => item.InstanceId));
@@ -566,6 +634,10 @@ namespace ProjectWeapon.SortieLoop.Tests
             Button open = ButtonNamed("Open Equipment");
             Assert.That(open.interactable, Is.False);
             open.onClick.Invoke();
+            Button zones = ButtonNamed("Open Zones");
+            Assert.That(zones.interactable, Is.False);
+            zones.onClick.Invoke();
+            Assert.That(VisibleButtons("Select Zone 1"), Is.Empty);
             yield return null;
             Assert.That(host.IsInLobby, Is.True);
             Assert.That(host.ActiveManifest, Is.Null);
@@ -646,6 +718,24 @@ namespace ProjectWeapon.SortieLoop.Tests
             Assert.That(active.CatalogMilestones.Single().SourceRunId, Is.EqualTo(priorMilestone.SourceRunId));
             CollectionAssert.AreEquivalent(afterSale.WeaponSales.Select(item => item.RequestId),
                 active.WeaponSales.Select(item => item.RequestId));
+        }
+
+        private TMP_Text? VisibleResultTitle()
+            => lobby.GetRootGameObjects().SelectMany(root => root.GetComponentsInChildren<TMP_Text>())
+                .SingleOrDefault(label => label.name == "Result Title");
+
+        private static IEnumerator ExpectExtractionHud(CombatActionHud hud, string message, string? progress = null)
+        {
+            Transform status = hud.SafeAreaRoot.Find("Extraction Status/Status");
+            TMP_Text title = status.Find("Title").GetComponent<TMP_Text>();
+            TMP_Text percentage = status.Find("Percentage").GetComponent<TMP_Text>();
+            yield return WaitUntilOrFail(() => status.gameObject.activeInHierarchy && title.text == message
+                && (progress == null || percentage.text == progress), "The extraction HUD did not refresh after the room frame.");
+
+            Assert.That(title.text.All(glyph => title.font.HasCharacter(glyph)), Is.True, "The live font must contain every label glyph.");
+            Assert.That(status.GetComponentsInChildren<Graphic>(true).All(graphic => !graphic.raycastTarget), Is.True);
+            Assert.That(status.Find("Progress Track").gameObject.activeSelf, Is.EqualTo(progress != null));
+            Assert.That(percentage.gameObject.activeSelf, Is.EqualTo(progress != null));
         }
 
         private void ClickByRaycast(Button button)
@@ -806,7 +896,7 @@ namespace ProjectWeapon.SortieLoop.Tests
             yield return Tap(5, ButtonNamed("Weapon Slot 2"));
             Assert.That(ButtonNamed("Weapon Slot 2").interactable, Is.False);
             Assert.That(ButtonNamed("Weapon Slot 1").interactable, Is.True);
-            Assert.That(ButtonNamed("Skill").interactable, Is.False);
+            Assert.That(ButtonNamed("Skill").interactable, Is.True);
             Assert.That(room.Encounter.Ranged.Brain.CurrentHealth, Is.EqualTo(before - 10f));
 
             yield return Tap(6, ButtonNamed("Weapon Slot 1"));
@@ -977,6 +1067,17 @@ namespace ProjectWeapon.SortieLoop.Tests
             Assert.That(pickedUp.Id, Is.EqualTo(drop.Item!.Id));
             Assert.That(pickedUp.Location.Kind, Is.EqualTo(WeaponLocationKind.Carried));
             Assert.That(drop.gameObject.activeSelf, Is.False);
+        }
+
+        private void DeliverLethalBossHit(Room room)
+        {
+            var actor = room.Encounter.Boss;
+            var position = new WorldPoint2D(actor.transform.position.x, actor.transform.position.y);
+            var target = new TargetCandidate(actor.Boss!.TargetId, position, true, true);
+            AreaDamageRequest strike = AreaDamageRequest.Circle(Guid.NewGuid(), "test-strike", position, 1, actor.Boss.Health);
+            DamageRequest hit = AreaDamageSelector.FindTargets(strike, new[] { target }).Single();
+            Assert.That(actor.ApplyDamage(hit, TimeSpan.FromSeconds(clock - sortieOrigin)), Is.True);
+            Assert.That(actor.Boss.IsDead, Is.True);
         }
 
         private IEnumerator DefeatRangedEnemy(Room room)
