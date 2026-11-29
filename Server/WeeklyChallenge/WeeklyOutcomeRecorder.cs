@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace ProjectWeapon.WeeklyChallenge;
@@ -12,6 +14,16 @@ public sealed record WeeklyScoringRules(int Extraction, int Boss, int PerRemaini
     int GradeOne, int GradeTwo, int GradeThree, int GradeFour, int GradeFive)
 {
     public static WeeklyScoringRules Prototype { get; } = new(1000, 500, 2, 10, 25, 60, 140, 300);
+
+    public string Version
+    {
+        get
+        {
+            string values = FormattableString.Invariant(
+                $"{Extraction},{Boss},{PerRemainingSecond},{GradeOne},{GradeTwo},{GradeThree},{GradeFour},{GradeFive}");
+            return "weekly-score-v1-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(values)));
+        }
+    }
 
     internal long GradeValue(int grade) => grade switch
     {
@@ -37,7 +49,7 @@ public interface IWeeklyOutcomeStore
 
 public enum WeeklyRecordStatus
 {
-    Recorded, AlreadyRecorded, InvalidOutcome, AuthorityUnavailable, Retryable
+    Recorded, AlreadyRecorded, InvalidOutcome, RulesUnavailable, AuthorityUnavailable, Retryable
 }
 
 public sealed record WeeklyRecordResult(WeeklyRecordStatus Status, WeeklyOutcomeReceipt? Outcome = null,
@@ -48,6 +60,7 @@ public sealed class WeeklyOutcomeRecorder
 {
     private readonly IWeeklyOutcomeStore store;
     private readonly WeeklyScoringRules rules;
+    private readonly string rulesVersion;
 
     public WeeklyOutcomeRecorder(IWeeklyOutcomeStore store, WeeklyScoringRules rules)
     {
@@ -56,6 +69,7 @@ public sealed class WeeklyOutcomeRecorder
         if (rules.Extraction <= 0 || rules.Boss < 0 || rules.PerRemainingSecond < 0
             || Enumerable.Range(1, 5).Any(grade => rules.GradeValue(grade) < 0))
             throw new ArgumentOutOfRangeException(nameof(rules));
+        rulesVersion = rules.Version;
     }
 
     public async Task<WeeklyRecordResult> RecordAsync(IssuedAttempt attempt, VerifiedWeeklyOutcome outcome)
@@ -65,23 +79,27 @@ public sealed class WeeklyOutcomeRecorder
         if (!IsValid(attempt, outcome))
             return new(WeeklyRecordStatus.InvalidOutcome);
 
-        var receipt = BuildReceipt(attempt, outcome);
+        WeeklyOutcomeReceipt? receipt = null;
         for (int tries = 0; tries < WeeklyChallengeIssuer.MaxTries; tries++)
         {
             var observed = await store.ReadAsync(attempt.AccountId);
             if (observed is null || string.IsNullOrWhiteSpace(observed.WriteLock)
                 || observed.Ledger is not { Outcomes: not null, PersonalBests: not null } ledger
-                || !StringComparer.Ordinal.Equals(ledger.AccountId, attempt.AccountId))
+                || !StringComparer.Ordinal.Equals(ledger.AccountId, attempt.AccountId)
+                || ledger.Outcomes.Any(item => item is null) || ledger.PersonalBests.Any(item => item is null))
                 return new(WeeklyRecordStatus.AuthorityUnavailable);
 
-            var best = ledger.PersonalBests.FirstOrDefault(item => item.WeekStartUtc == receipt.WeekStartUtc);
             var previous = ledger.Outcomes.FirstOrDefault(item => item.AttemptId == attempt.AttemptId);
             if (previous is not null)
                 return new(WeeklyRecordStatus.AlreadyRecorded, previous, ledger.PersonalBests
                     .FirstOrDefault(item => item.WeekStartUtc == previous.WeekStartUtc));
-            if (ledger.Outcomes.Any(item => item.SubmissionId == receipt.SubmissionId))
+            if (ledger.Outcomes.Any(item => item.SubmissionId == outcome.SubmissionId))
                 return new(WeeklyRecordStatus.InvalidOutcome);
+            if (!StringComparer.Ordinal.Equals(attempt.Conditions.RulesVersion, rulesVersion))
+                return new(WeeklyRecordStatus.RulesUnavailable);
 
+            receipt ??= BuildReceipt(attempt, outcome);
+            var best = ledger.PersonalBests.FirstOrDefault(item => item.WeekStartUtc == receipt.WeekStartUtc);
             bool becomesBest = receipt.Extracted && IsBetter(receipt, best);
             var next = ledger with
             {

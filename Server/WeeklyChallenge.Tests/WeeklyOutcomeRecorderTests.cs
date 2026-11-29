@@ -10,7 +10,7 @@ public sealed class WeeklyOutcomeRecorderTests
 {
     private static readonly DateTimeOffset Monday = new(2026, 11, 23, 0, 0, 0, TimeSpan.Zero);
     private static readonly WeeklyConditions Week = new(Monday, "conditions", "map", 1, "enemies", "chests",
-        "rules", "gear", "old_sword", null, 120);
+        WeeklyScoringRules.Prototype.Version, "gear", "old_sword", null, 120);
 
     [Test]
     public async Task FailureStoresZeroWithoutReplacingEarlierBest()
@@ -80,6 +80,37 @@ public sealed class WeeklyOutcomeRecorderTests
         Assert.That(store.Ledger.Outcomes.Select(x => x.AttemptId), Is.EquivalentTo(new[] { early.AttemptId, late.AttemptId }));
     }
 
+    [Test]
+    public async Task ChangedScoringRulesCanReplayButCannotScoreAnotherAttemptUnderTheOldVersion()
+    {
+        var store = new MemoryStore();
+        var original = new WeeklyOutcomeRecorder(store, WeeklyScoringRules.Prototype);
+        var changed = new WeeklyOutcomeRecorder(store, WeeklyScoringRules.Prototype with { Boss = 900 });
+        var attempt = Attempt(Week, Monday);
+        var outcome = new VerifiedWeeklyOutcome(Guid.NewGuid(), Monday.AddSeconds(60), true, true, []);
+        var first = await original.RecordAsync(attempt, outcome);
+        var replay = await changed.RecordAsync(attempt, outcome);
+        var rejected = await changed.RecordAsync(Attempt(Week, Monday), outcome with { SubmissionId = Guid.NewGuid() });
+
+        Assert.That(first.Outcome!.Score, Is.EqualTo(1620));
+        Assert.That(replay.Outcome, Is.EqualTo(first.Outcome));
+        Assert.That(rejected.Status, Is.EqualTo(WeeklyRecordStatus.RulesUnavailable));
+        Assert.That(store.Writes, Is.EqualTo(1));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task NullReceiptInProtectedArraysMakesAuthorityUnavailable(bool corruptOutcomes)
+    {
+        var store = new MemoryStore();
+        store.Corrupt(corruptOutcomes);
+        var result = await new WeeklyOutcomeRecorder(store, WeeklyScoringRules.Prototype).RecordAsync(
+            Attempt(Week, Monday), new(Guid.NewGuid(), Monday.AddSeconds(1), true, false, []));
+
+        Assert.That(result.Status, Is.EqualTo(WeeklyRecordStatus.AuthorityUnavailable));
+        Assert.That(store.Writes, Is.Zero);
+    }
+
     private static IssuedAttempt Attempt(WeeklyConditions week, DateTimeOffset start)
         => new(Guid.NewGuid(), Guid.NewGuid(), "alice", week, 1, start,
             start.AddSeconds(week.DurationSeconds) < week.WeekEndUtc ? start.AddSeconds(week.DurationSeconds) : week.WeekEndUtc);
@@ -111,5 +142,8 @@ public sealed class WeeklyOutcomeRecorderTests
             Ledger = Ledger with { Outcomes = [receipt], PersonalBests = [receipt] };
             Writes++;
         }
+
+        public void Corrupt(bool outcomes)
+            => Ledger = outcomes ? Ledger with { Outcomes = [null!] } : Ledger with { PersonalBests = [null!] };
     }
 }
