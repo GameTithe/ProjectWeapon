@@ -3,6 +3,7 @@
     "rootNamespace": "ProjectWeapon.ZoneOneGreybox",
     "references": [
         "ProjectWeapon.AutoAttack",
+        "ProjectWeapon.DaggerSkill",
         "ProjectWeapon.Chest",
         "ProjectWeapon.Enemies.Boss",
         "ProjectWeapon.Enemies.Melee",
