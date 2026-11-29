@@ -73,6 +73,24 @@ namespace ProjectWeapon.Combat.Tests
             Assert.That(SelectIds(initial, 3, 1, candidates), Is.EqualTo(new[] { "Z" }));
         }
 
+        [TestCase(-1, 0, 1, 0)]
+        [TestCase(0, -1, 0, 1)]
+        public void EqualDistanceCollidersOfOneTargetUseTheSameAnchorInBothOrders(
+            float anchorX, float anchorY, float alternateX, float alternateY)
+        {
+            TargetCandidate initial = Candidate("first", 0, 0);
+            TargetCandidate anchor = Candidate("split", anchorX, anchorY);
+            TargetCandidate alternate = Candidate("split", alternateX, alternateY);
+            TargetCandidate followUp = Candidate("follow-up", anchorX * 2, anchorY * 2);
+
+            var first = ChainTargetSelector.FindAdditionalTargets(initial, 2, 1, new[] { alternate, followUp, anchor });
+            var second = ChainTargetSelector.FindAdditionalTargets(initial, 2, 1, new[] { anchor, followUp, alternate });
+
+            Assert.That(first.Select(hit => hit.TargetId), Is.EqualTo(new[] { "split", "follow-up" }));
+            Assert.That(first[0].Position, Is.EqualTo(anchor.Position));
+            Assert.That(second, Is.EqualTo(first));
+        }
+
         [Test]
         public void BoundaryIsInclusiveAndNearbyIneligibleTargetsDoNotEnterChain()
         {

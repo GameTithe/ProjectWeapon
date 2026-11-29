@@ -26,6 +26,9 @@ namespace ProjectWeapon.Combat
                 if (!StringComparer.Ordinal.Equals(initialHit.TargetId, candidate.TargetId))
                     remaining.Add(candidate);
             }
+            // The shared selector keeps the first candidate for equal distance and equal ID.
+            // Resolve that final tie by coordinate so a collider cannot move the next hop based on input order.
+            remaining.Sort(ComparePosition);
 
             var selected = new List<TargetCandidate>(Math.Min(maximumAdditionalHits, remaining.Count));
             WorldPoint2D origin = initialHit.Position;
@@ -42,6 +45,12 @@ namespace ProjectWeapon.Combat
             }
 
             return selected.AsReadOnly();
+        }
+
+        private static int ComparePosition(TargetCandidate left, TargetCandidate right)
+        {
+            int x = left.Position.X.CompareTo(right.Position.X);
+            return x != 0 ? x : left.Position.Y.CompareTo(right.Position.Y);
         }
     }
 }
