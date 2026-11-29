@@ -11,7 +11,7 @@ namespace ProjectWeapon.DaggerSkill
 {
     public readonly struct DaggerDoubleSlashStrike
     {
-        internal DaggerDoubleSlashStrike(ManualSkillActivationRequest activation, int strikeIndex, TimeSpan effectiveAt,
+        internal DaggerDoubleSlashStrike(ManualSkillActivationRequest activation, int strikeIndex, TimeSpan effectiveAt, TimeSpan observedAt,
             AreaDamageRequest area, IReadOnlyList<DamageRequest> hits)
         {
             RunId = activation.RunId;
@@ -19,6 +19,7 @@ namespace ProjectWeapon.DaggerSkill
             GestureId = activation.GestureId;
             StrikeIndex = strikeIndex;
             EffectiveAt = effectiveAt;
+            ObservedAt = observedAt;
             Area = area;
             Hits = hits;
         }
@@ -28,6 +29,7 @@ namespace ProjectWeapon.DaggerSkill
         public Guid GestureId { get; }
         public int StrikeIndex { get; }
         public TimeSpan EffectiveAt { get; }
+        public TimeSpan ObservedAt { get; }
         public AreaDamageRequest Area { get; }
         public IReadOnlyList<DamageRequest> Hits { get; }
     }
@@ -37,11 +39,11 @@ namespace ProjectWeapon.DaggerSkill
     {
         private readonly RunState run;
         private readonly RunId runId;
-        private readonly Func<IReadOnlyList<TargetCandidate>> readCandidates;
+        private readonly Func<WorldPoint2D, IReadOnlyList<TargetCandidate>> readCandidates;
         private readonly Action<DaggerDoubleSlashStrike> applyStrike;
         private readonly List<FollowUp> pending = new List<FollowUp>();
 
-        public DaggerDoubleSlashEffect(RunState run, Func<IReadOnlyList<TargetCandidate>> readCandidates,
+        public DaggerDoubleSlashEffect(RunState run, Func<WorldPoint2D, IReadOnlyList<TargetCandidate>> readCandidates,
             Action<DaggerDoubleSlashStrike> applyStrike)
         {
             this.run = run ?? throw new ArgumentNullException(nameof(run));
@@ -61,7 +63,7 @@ namespace ProjectWeapon.DaggerSkill
                 pattern.MaxAimDistance, pattern.Damage, request.Aim.Vector, pattern.ArcDegrees);
             AreaDamageRequest second = AreaDamageRequest.Sector(Guid.NewGuid(), request.AttackerId, request.Origin,
                 pattern.MaxAimDistance, pattern.Damage, request.Aim.Vector, pattern.ArcDegrees);
-            Apply(request, 0, request.StartedAt, first);
+            Apply(request, 0, request.StartedAt, request.StartedAt, first);
 
             if (IsLive(hitsAt))
             {
@@ -71,7 +73,7 @@ namespace ProjectWeapon.DaggerSkill
             return true;
         }
 
-        /// <summary>Consumes due strikes in time order, before later timestamped damage is applied.</summary>
+        /// <summary>Consumes due strikes in scheduled order with the live frame time for the damage receiver.</summary>
         public void Advance(TimeSpan now)
         {
             while (pending.Count != 0)
@@ -87,16 +89,17 @@ namespace ProjectWeapon.DaggerSkill
                     return;
 
                 pending.RemoveAt(0);
-                Apply(strike.Cast, 1, strike.HitsAt, strike.Area);
+                Apply(strike.Cast, 1, strike.HitsAt, now, strike.Area);
             }
         }
 
         private bool IsLive(TimeSpan time) => run.CurrentRun is { } session && session.Id == runId
             && run.Result == null && time >= session.StartedAt && time < session.Deadline;
 
-        private void Apply(ManualSkillActivationRequest request, int index, TimeSpan time, AreaDamageRequest area)
-            => applyStrike(new DaggerDoubleSlashStrike(request, index, time, area,
-                AreaDamageSelector.FindTargets(area, readCandidates())));
+        private void Apply(ManualSkillActivationRequest request, int index, TimeSpan scheduledAt,
+            TimeSpan observedAt, AreaDamageRequest area)
+            => applyStrike(new DaggerDoubleSlashStrike(request, index, scheduledAt, observedAt, area,
+                AreaDamageSelector.FindTargets(area, readCandidates(area.Origin))));
 
         private readonly struct FollowUp
         {

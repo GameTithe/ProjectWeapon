@@ -977,7 +977,7 @@ namespace ProjectWeapon.SortieLoop.Tests
                 "The original dagger's follow-up did not resolve.");
             host.ActiveHud.Refresh();
             Assert.That(firstSlot.interactable, Is.True);
-            Assert.That(ButtonNamed("Skill").interactable, Is.False);
+            Assert.That(ButtonNamed("Skill").interactable, Is.True);
             yield return Tap(7, firstSlot);
             Assert.That(ButtonNamed("Skill").interactable, Is.True);
         }

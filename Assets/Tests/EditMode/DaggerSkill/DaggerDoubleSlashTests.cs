@@ -135,6 +135,7 @@ namespace ProjectWeapon.DaggerSkill.Tests
             Assert.That(Activate(100, gesture, first, Right), Is.EqualTo(ManualSkillActivationStatus.Started));
             Advance(250);
             Assert.That(strikes[1].EffectiveAt, Is.EqualTo(Ms(210)));
+            Assert.That(strikes[1].ObservedAt, Is.EqualTo(Ms(250)));
             Assert.That(locks.ReadyAt(CombatWeaponAction.Skill, first.Id), Is.EqualTo(Ms(4900)));
             Assert.That(locks.ReadyAt(CombatWeaponAction.Skill, second.Id), Is.EqualTo(Ms(900)));
             Assert.That(Activate(4899, Guid.NewGuid(), first, Right), Is.EqualTo(ManualSkillActivationStatus.Unavailable));
@@ -190,7 +191,7 @@ namespace ProjectWeapon.DaggerSkill.Tests
             locks = new WeaponActionLocks();
             selection = new EquippedWeaponSelection(run, new InventoryService(new[] { first, second }), catalog,
                 () => false, locks);
-            effect = new DaggerDoubleSlashEffect(run, () => candidates, apply);
+            effect = new DaggerDoubleSlashEffect(run, _ => candidates, apply);
             executor = new ManualSkillExecutor(run, selection, effect, () => false, _ => null, Attacker);
         }
 

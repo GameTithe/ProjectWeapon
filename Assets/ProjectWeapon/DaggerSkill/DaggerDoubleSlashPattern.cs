@@ -22,7 +22,8 @@ namespace ProjectWeapon.DaggerSkill
 
         internal bool CanStart(ManualSkillActivationRequest request)
             => request.Pattern == this && request.Weapon.Definition && request.Weapon.Definition.Skill == this
-                && request.Weapon.Definition.Id.Equals(Dagger) && AimKind == ManualSkillAimKind.Direction
+                && request.Weapon.Definition.Id.Equals(Dagger) && request.Weapon.Definition.Grade == 1
+                && request.Weapon.Definition.Kind == WeaponKind.Dagger && AimKind == ManualSkillAimKind.Direction
                 && request.Aim.Kind == ManualSkillAimKind.Direction && followUpMilliseconds > 0
                 && request.StartedAt <= TimeSpan.MaxValue - FollowUpDelay
                 && float.IsFinite(MaxAimDistance) && MaxAimDistance > 0f

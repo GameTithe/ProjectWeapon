@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using ProjectWeapon.AutoAttack;
 using ProjectWeapon.Combat;
+using ProjectWeapon.DaggerSkill;
 using ProjectWeapon.Dungeon;
 using ProjectWeapon.Enemies;
 using ProjectWeapon.Enemies.Boss;
@@ -55,6 +56,7 @@ namespace ProjectWeapon.ZoneOneGreybox
         private Rigidbody2D meleeBody = null!;
         private AutoAttackScheduler attacks = null!;
         private DaggerFlurry? activeFlurry;
+        private DaggerDoubleSlashEffect daggerSkill = null!;
         private WoodenSpearThrustEffect spearThrust = null!;
         private SpriteRenderer meleeVisual = null!;
         private SpriteRenderer rangedVisual = null!;
@@ -76,6 +78,8 @@ namespace ProjectWeapon.ZoneOneGreybox
             Func<bool> isDodging, Func<TimeSpan> readTime, InventoryService field, WeaponDefinition? activeWeapon)
         {
             run = state;
+            daggerSkill = new DaggerDoubleSlashEffect(run,
+                origin => ReadManualTargets(new Vector2(origin.X, origin.Y)), ApplyDaggerSkill);
             spearThrust = new WoodenSpearThrustEffect(run);
             this.readTime = readTime;
             this.field = field ?? throw new ArgumentNullException(nameof(field));
@@ -116,7 +120,8 @@ namespace ProjectWeapon.ZoneOneGreybox
             || (run.Phase == RunPhase.Exploring && activeFlurry is { IsFinished: false });
 
         public static bool SupportsManualSkill(ManualSkillPattern pattern)
-            => pattern is OldSwordWideSlashPattern or MaceShockwavePattern or WoodenSpearThrustPattern;
+            => pattern is OldSwordWideSlashPattern or MaceShockwavePattern or WoodenSpearThrustPattern
+                or DaggerDoubleSlashPattern;
 
         private IReadOnlyList<TargetCandidate> ReadManualTargets() => ReadManualTargets(player.position);
 
@@ -130,6 +135,9 @@ namespace ProjectWeapon.ZoneOneGreybox
 
         bool IManualSkillEffect.TryStart(ManualSkillActivationRequest request)
         {
+            if (request.Pattern is DaggerDoubleSlashPattern)
+                return daggerSkill.TryStart(request);
+
             if (request.Pattern is WoodenSpearThrustPattern)
             {
                 if (!spearThrust.TryStart(request))
@@ -209,6 +217,7 @@ namespace ProjectWeapon.ZoneOneGreybox
         {
             Vector2 origin = player.position;
             AdvanceDagger(now, origin);
+            daggerSkill.Advance(now);
             if (AdvanceSpearThrust(now) || spearThrust.IsBusy || !attacks.IsEffective || activeFlurry != null)
                 return;
 
@@ -234,6 +243,12 @@ namespace ProjectWeapon.ZoneOneGreybox
             Vector2 position = boss.transform.position;
             BossShockwave target = boss.Boss!;
             return new TargetCandidate(target.TargetId, Point(position), !target.IsDead, HasClearPath(origin, position));
+        }
+
+        private void ApplyDaggerSkill(DaggerDoubleSlashStrike strike)
+        {
+            foreach (DamageRequest hit in strike.Hits)
+                HitEnemy(hit, strike.ObservedAt);
         }
 
         private bool AdvanceSpearThrust(TimeSpan now)
